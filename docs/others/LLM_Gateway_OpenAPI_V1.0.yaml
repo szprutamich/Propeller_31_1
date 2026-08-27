@@ -1,0 +1,1817 @@
+openapi: "3.1.0"
+
+info:
+  title: LLM Gateway Platform API
+  version: "1.0.0"
+  description: |
+    Normative OpenAPI specification for the LLM Gateway Platform.
+    All endpoints are versioned under /v1.
+    Source of truth: RFP-LLM-Gateway-V3.md §5.3
+    Implements Plan D artifact: D8
+  contact:
+    name: Platform Engineering
+  license:
+    name: Internal
+
+servers:
+  - url: https://{gateway-host}/v1
+    description: Production gateway
+    variables:
+      gateway-host:
+        default: api.llm-gateway.internal
+
+tags:
+  - name: Completions
+    description: Chat completion requests (synchronous and async)
+  - name: Queue
+    description: Async queue status and management
+  - name: Health
+    description: Platform health
+  - name: Cache
+    description: Semantic cache management
+  - name: Analytics
+    description: Dashboard metrics and conversational analytics
+  - name: Models
+    description: Model registry management
+  - name: Routing
+    description: Routing configuration management
+  - name: Users
+    description: User and API key management
+  - name: Admin
+    description: Administrative operations (simulation, DLQ)
+
+security:
+  - ApiKeyAuth: []
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PATHS
+# ─────────────────────────────────────────────────────────────────────────────
+
+paths:
+
+  /chat/completions:
+    post:
+      tags: [Completions]
+      summary: Submit chat completion
+      description: |
+        Submits a chat completion request. Returns 200 OK (synchronous) or
+        202 Accepted (queued when rate limited). NFR headers guide model selection.
+      operationId: createCompletion
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/NFRLatency'
+        - $ref: '#/components/parameters/NFRCost'
+        - $ref: '#/components/parameters/NFRAccuracy'
+        - $ref: '#/components/parameters/ModelPreference'
+        - $ref: '#/components/parameters/ContextWindow'
+        - $ref: '#/components/parameters/StreamRequired'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompletionRequest'
+      responses:
+        '200':
+          description: Synchronous completion response
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            X-Trace-Id:
+              $ref: '#/components/headers/XTraceId'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/XRateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/XRateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/XRateLimitReset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompletionResponse'
+        '202':
+          description: Request accepted into priority queue
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueuedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/QuotaExceeded'
+        '502':
+          $ref: '#/components/responses/ProviderError'
+        '504':
+          $ref: '#/components/responses/ProviderTimeout'
+
+  /queue/{queue_id}/status:
+    get:
+      tags: [Queue]
+      summary: Get queue job status
+      operationId: getQueueStatus
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: queue_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Current queue job status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /health:
+    get:
+      tags: [Health]
+      summary: Platform health check
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: All subsystems healthy or degraded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: One or more critical subsystems unhealthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /cache/stats:
+    get:
+      tags: [Cache]
+      summary: Get semantic cache statistics
+      operationId: getCacheStats
+      security:
+        - JWTAuth: []
+      responses:
+        '200':
+          description: Cache effectiveness statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CacheStats'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /cache:
+    delete:
+      tags: [Cache]
+      summary: Invalidate cache entries
+      operationId: invalidateCache
+      security:
+        - JWTAuth: ['admin']
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CacheInvalidationRequest'
+      responses:
+        '200':
+          description: Cache entries invalidated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CacheInvalidationResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /analytics/metrics:
+    get:
+      tags: [Analytics]
+      summary: Get aggregated KPI metrics
+      operationId: getAnalyticsMetrics
+      security:
+        - JWTAuth: []
+      parameters:
+        - name: window
+          in: query
+          schema:
+            type: string
+            enum: [1h, 24h, 7d, 30d]
+            default: 24h
+        - name: model
+          in: query
+          schema:
+            type: string
+        - name: provider
+          in: query
+          schema:
+            type: string
+        - name: tier
+          in: query
+          schema:
+            type: string
+            enum: [free, basic, pro, enterprise]
+      responses:
+        '200':
+          description: Aggregated analytics metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsMetrics'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /analytics/chat:
+    post:
+      tags: [Analytics]
+      summary: Conversational analytics query
+      operationId: analyticsChat
+      security:
+        - JWTAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalyticsChatRequest'
+      responses:
+        '200':
+          description: Analytics answer with chart data
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsChatResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /analytics/export:
+    get:
+      tags: [Analytics]
+      summary: Export analytics metrics as CSV or PDF
+      operationId: exportAnalytics
+      security:
+        - JWTAuth: []
+      parameters:
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [csv, pdf]
+            default: csv
+        - name: window
+          in: query
+          schema:
+            type: string
+            enum: [1h, 24h, 7d, 30d]
+            default: 24h
+        - name: model
+          in: query
+          schema:
+            type: string
+        - name: provider
+          in: query
+          schema:
+            type: string
+        - name: tier
+          in: query
+          schema:
+            type: string
+            enum: [free, basic, pro, enterprise]
+      responses:
+        '200':
+          description: File download
+          content:
+            text/csv:
+              schema:
+                type: string
+                format: binary
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /models:
+    get:
+      tags: [Models]
+      summary: List all registered models
+      operationId: listModels
+      security:
+        - JWTAuth: []
+      responses:
+        '200':
+          description: Model list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /models/{model_id}:
+    put:
+      tags: [Models]
+      summary: Update model configuration
+      operationId: updateModel
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: model_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelUpdateRequest'
+      responses:
+        '200':
+          description: Updated model
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Model'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /routing:
+    get:
+      tags: [Routing]
+      summary: Get active routing configuration
+      operationId: getRouting
+      security:
+        - JWTAuth: []
+      responses:
+        '200':
+          description: Active routing configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutingConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [Routing]
+      summary: Update routing configuration
+      operationId: updateRouting
+      security:
+        - JWTAuth: ['admin']
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoutingUpdateRequest'
+      responses:
+        '200':
+          description: Routing updated and propagated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutingUpdateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /routing/history:
+    get:
+      tags: [Routing]
+      summary: Get routing configuration version history
+      operationId: getRoutingHistory
+      security:
+        - JWTAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 20
+            maximum: 100
+      responses:
+        '200':
+          description: Routing config version history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutingHistory'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /routing/rollback:
+    post:
+      tags: [Routing]
+      summary: Rollback routing to a previous version
+      operationId: rollbackRouting
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: to_version
+          in: query
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  maxLength: 1000
+      responses:
+        '200':
+          description: Rollback applied and propagated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutingUpdateResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /users:
+    get:
+      tags: [Users]
+      summary: List all users
+      operationId: listUsers
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: tier
+          in: query
+          schema:
+            type: string
+            enum: [free, basic, pro, enterprise]
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [active, inactive]
+            default: active
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: User list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Users]
+      summary: Create a new user
+      operationId: createUser
+      security:
+        - JWTAuth: ['admin']
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserCreateRequest'
+      responses:
+        '201':
+          description: User created; API key shown once only
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserCreateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /users/{user_id}/tier:
+    put:
+      tags: [Users]
+      summary: Change user tier
+      operationId: changeUserTier
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TierChangeRequest'
+      responses:
+        '200':
+          description: Tier changed and propagated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TierChangeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /users/{user_id}/api-key/rotate:
+    post:
+      tags: [Users]
+      summary: Rotate API key with grace period
+      operationId: rotateApiKey
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApiKeyRotateRequest'
+      responses:
+        '200':
+          description: New API key issued; shown once only
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyRotateResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /users/{user_id}/api-key:
+    delete:
+      tags: [Users]
+      summary: Immediately revoke API key
+      operationId: revokeApiKey
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: API key revoked immediately
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiKeyRevokeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/simulate-failure:
+    post:
+      tags: [Admin]
+      summary: Simulate provider failure for testing
+      operationId: simulateFailure
+      security:
+        - JWTAuth: ['admin']
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimulateFailureRequest'
+      responses:
+        '200':
+          description: Simulation started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimulateFailureResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /admin/simulate-failure/{simulation_id}:
+    delete:
+      tags: [Admin]
+      summary: Cancel active failure simulation
+      operationId: cancelSimulation
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: simulation_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Simulation cancelled
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/queue/dlq:
+    get:
+      tags: [Admin]
+      summary: List dead-lettered messages
+      operationId: listDLQ
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: tier
+          in: query
+          schema:
+            type: string
+            enum: [free, basic, pro, enterprise]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+            maximum: 200
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Dead-letter queue contents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DLQList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /admin/queue/replay/{queue_id}:
+    post:
+      tags: [Admin]
+      summary: Replay a dead-lettered message
+      operationId: replayDLQMessage
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: queue_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReplayRequest'
+      responses:
+        '202':
+          description: Message re-enqueued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReplayResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /admin/queue/dlq/{queue_id}:
+    delete:
+      tags: [Admin]
+      summary: Discard a dead-lettered message
+      operationId: discardDLQMessage
+      security:
+        - JWTAuth: ['admin']
+      parameters:
+        - name: queue_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Message discarded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queue_id:
+                    type: string
+                    format: uuid
+                  discarded_at:
+                    type: string
+                    format: date-time
+                  audit_id:
+                    type: string
+                    format: uuid
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# COMPONENTS
+# ─────────────────────────────────────────────────────────────────────────────
+
+components:
+
+  securitySchemes:
+    ApiKeyAuth:
+      type: http
+      scheme: bearer
+      description: Gateway API key (Bearer token). Used for /chat/completions and /queue/* endpoints.
+    JWTAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RS256-signed JWT session token. Used for all management and analytics endpoints.
+
+  parameters:
+    NFRLatency:
+      name: X-NFR-Latency
+      in: header
+      schema:
+        type: string
+        enum: [low, medium, high]
+        default: medium
+      description: Latency preference for model selection (weight 30%)
+    NFRCost:
+      name: X-NFR-Cost
+      in: header
+      schema:
+        type: string
+        enum: [low, medium, high]
+        default: medium
+      description: Cost preference for model selection (weight 40%)
+    NFRAccuracy:
+      name: X-NFR-Accuracy
+      in: header
+      schema:
+        type: string
+        enum: [standard, high, critical]
+        default: standard
+      description: Accuracy preference for model selection (weight 30%)
+    ModelPreference:
+      name: X-Model-Preference
+      in: header
+      schema:
+        type: string
+      description: Preferred model hint (e.g. gpt-4-turbo). Honoured if available and policy permits.
+    ContextWindow:
+      name: X-Context-Window
+      in: header
+      schema:
+        type: string
+        enum: [4k, 8k, 16k, 32k, 128k]
+      description: Minimum context window required.
+    StreamRequired:
+      name: X-Stream-Required
+      in: header
+      schema:
+        type: string
+        enum: ["true", "false"]
+      description: Whether streaming response is required.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      schema:
+        type: string
+        maxLength: 128
+      description: Client-supplied idempotency key. Prevents duplicate queued jobs on retry.
+
+  headers:
+    XRequestId:
+      schema:
+        type: string
+        format: uuid
+      description: Gateway-assigned request UUID
+    XTraceId:
+      schema:
+        type: string
+      description: OpenTelemetry trace ID
+    XRateLimitLimit:
+      schema:
+        type: integer
+      description: Per-minute request limit for the authenticated tier
+    XRateLimitRemaining:
+      schema:
+        type: integer
+      description: Remaining requests in the current minute window
+    XRateLimitReset:
+      schema:
+        type: integer
+      description: Unix timestamp when the rate limit window resets
+
+  responses:
+    BadRequest:
+      description: Malformed request or invalid parameter
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Authenticated role does not permit this operation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource does not exist
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: State conflict (e.g. idempotency conflict or already-replayed message)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ValidationError:
+      description: Request body fails schema validation
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    QuotaExceeded:
+      description: Daily quota exhausted for the API key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ProviderError:
+      description: All providers in failover chain returned errors
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ProviderTimeout:
+      description: All providers timed out
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+
+    # ── Request bodies ──────────────────────────────────────────────────────
+
+    CompletionRequest:
+      type: object
+      required: [messages]
+      properties:
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [system, user, assistant]
+              content:
+                type: string
+                maxLength: 500000
+        temperature:
+          type: number
+          minimum: 0.0
+          maximum: 2.0
+          default: 1.0
+        max_tokens:
+          type: integer
+          minimum: 1
+          default: 1024
+        stream:
+          type: boolean
+          default: false
+        stop:
+          type: array
+          maxItems: 4
+          items:
+            type: string
+        top_p:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+          default: 1.0
+        frequency_penalty:
+          type: number
+          minimum: -2.0
+          maximum: 2.0
+          default: 0.0
+        presence_penalty:
+          type: number
+          minimum: -2.0
+          maximum: 2.0
+          default: 0.0
+
+    CacheInvalidationRequest:
+      type: object
+      required: [invalidation_type, reason]
+      properties:
+        invalidation_type:
+          type: string
+          enum: [pattern, entry_id, all]
+        pattern:
+          type: string
+        entry_id:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          maxLength: 1000
+
+    AnalyticsChatRequest:
+      type: object
+      required: [question]
+      properties:
+        question:
+          type: string
+          maxLength: 2000
+        session_id:
+          type: string
+          format: uuid
+        conversation_history:
+          type: array
+          items:
+            type: object
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                type: string
+              sql_used:
+                type: string
+
+    ModelUpdateRequest:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [active, inactive]
+        cost_per_1k_input_tokens_usd:
+          type: number
+          minimum: 0
+        cost_per_1k_output_tokens_usd:
+          type: number
+          minimum: 0
+        nfr_scores:
+          $ref: '#/components/schemas/NFRScores'
+
+    RoutingUpdateRequest:
+      type: object
+      properties:
+        failover_chain:
+          type: array
+          items:
+            $ref: '#/components/schemas/FailoverLevel'
+        nfr_mapping:
+          type: array
+          items:
+            $ref: '#/components/schemas/NFRMapping'
+        similarity_threshold:
+          type: number
+          minimum: 0.700
+          maximum: 0.990
+        change_reason:
+          type: string
+          maxLength: 1000
+
+    UserCreateRequest:
+      type: object
+      required: [display_name, tier, contact_email]
+      properties:
+        display_name:
+          type: string
+          maxLength: 200
+        tier:
+          type: string
+          enum: [free, basic, pro, enterprise]
+        contact_email:
+          type: string
+          format: email
+          maxLength: 320
+        api_key_expires_days:
+          type: integer
+          minimum: 1
+
+    TierChangeRequest:
+      type: object
+      required: [tier]
+      properties:
+        tier:
+          type: string
+          enum: [free, basic, pro, enterprise]
+        change_reason:
+          type: string
+          maxLength: 1000
+
+    ApiKeyRotateRequest:
+      type: object
+      properties:
+        grace_period_minutes:
+          type: integer
+          default: 60
+          minimum: 0
+          maximum: 1440
+        new_expires_days:
+          type: integer
+          minimum: 1
+
+    SimulateFailureRequest:
+      type: object
+      required: [target_type, target, failure_mode, duration_seconds, reason]
+      properties:
+        target_type:
+          type: string
+          enum: [provider, model]
+        target:
+          type: string
+        failure_mode:
+          type: string
+          enum: [timeout, error_5xx, latency_spike]
+        duration_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+        reason:
+          type: string
+          maxLength: 1000
+
+    ReplayRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          maxLength: 1000
+
+    # ── Response bodies ─────────────────────────────────────────────────────
+
+    CompletionResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: chat.completion
+        created:
+          type: integer
+        model:
+          type: string
+        provider:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              message:
+                type: object
+                properties:
+                  role:
+                    type: string
+                  content:
+                    type: string
+              finish_reason:
+                type: string
+                enum: [stop, length, content_filter]
+        usage:
+          type: object
+          properties:
+            prompt_tokens:
+              type: integer
+            completion_tokens:
+              type: integer
+            total_tokens:
+              type: integer
+        metadata:
+          $ref: '#/components/schemas/CompletionMetadata'
+
+    CompletionMetadata:
+      type: object
+      properties:
+        cache_hit:
+          type: boolean
+        similarity_score:
+          type: number
+          nullable: true
+        cache_age_seconds:
+          type: integer
+          nullable: true
+        latency_ms:
+          type: integer
+        gateway_overhead_ms:
+          type: integer
+        cost_usd:
+          type: number
+        failover_attempts:
+          type: integer
+        failover_chain:
+          type: array
+          items:
+            type: object
+            properties:
+              level:
+                type: integer
+              model:
+                type: string
+              provider:
+                type: string
+              failure_reason:
+                type: string
+        selected_model:
+          type: string
+        selected_provider:
+          type: string
+        selected_reason:
+          type: string
+          enum: [nfr_weighted_score, semantic_cache_hit, model_preference]
+        nfr_latency:
+          type: string
+        nfr_cost:
+          type: string
+        nfr_accuracy:
+          type: string
+        request_id:
+          type: string
+          format: uuid
+        queue_id:
+          type: string
+          format: uuid
+          nullable: true
+
+    QueuedResponse:
+      type: object
+      properties:
+        queue_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [queued]
+        status_url:
+          type: string
+        retry_after_seconds:
+          type: integer
+        position_estimate:
+          type: integer
+        tier:
+          type: string
+          enum: [free, basic, pro, enterprise]
+        enqueued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        request_id:
+          type: string
+          format: uuid
+
+    QueueStatus:
+      type: object
+      properties:
+        queue_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [queued, processing, completed, failed, expired, dead_lettered]
+        tier:
+          type: string
+        enqueued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        processing_started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        retry_count:
+          type: integer
+        result:
+          $ref: '#/components/schemas/CompletionResponse'
+          nullable: true
+        error:
+          nullable: true
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            failed_providers:
+              type: array
+              items:
+                type: string
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded, unhealthy]
+        timestamp:
+          type: string
+          format: date-time
+        version:
+          type: string
+        subsystems:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              status:
+                type: string
+              latency_ms:
+                type: integer
+
+    CacheStats:
+      type: object
+      properties:
+        total_entries:
+          type: integer
+        hit_rate_percent:
+          type: number
+        miss_rate_percent:
+          type: number
+        estimated_cost_savings_usd:
+          type: number
+        avoided_llm_calls:
+          type: integer
+        similarity_threshold:
+          type: number
+        average_lookup_latency_ms:
+          type: number
+        p95_lookup_latency_ms:
+          type: number
+        cache_size_mb:
+          type: integer
+        oldest_entry_age_seconds:
+          type: integer
+
+    CacheInvalidationResponse:
+      type: object
+      properties:
+        invalidated_count:
+          type: integer
+        invalidation_type:
+          type: string
+        requested_by:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+    AnalyticsMetrics:
+      type: object
+      properties:
+        window:
+          type: string
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        kpis:
+          type: object
+          properties:
+            total_requests:
+              type: integer
+            cache_hit_rate_percent:
+              type: number
+            average_latency_ms:
+              type: number
+            p95_latency_ms:
+              type: number
+            p99_latency_ms:
+              type: number
+            estimated_cost_usd:
+              type: number
+            estimated_savings_usd:
+              type: number
+            error_rate_percent:
+              type: number
+            active_models:
+              type: integer
+            total_tokens:
+              type: integer
+        model_distribution:
+          type: array
+          items:
+            type: object
+        tier_distribution:
+          type: array
+          items:
+            type: object
+        time_series:
+          type: array
+          items:
+            type: object
+
+    AnalyticsChatResponse:
+      type: object
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        answer:
+          type: string
+        sql_used:
+          type: string
+        data:
+          type: array
+          items:
+            type: object
+        chart:
+          type: object
+          properties:
+            type:
+              type: string
+            x_axis:
+              type: string
+            y_axis:
+              type: string
+            title:
+              type: string
+        query_intent:
+          type: string
+        confidence:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        latency_ms:
+          type: integer
+
+    Model:
+      type: object
+      properties:
+        model_id:
+          type: string
+        display_name:
+          type: string
+        provider:
+          type: string
+        family:
+          type: string
+        status:
+          type: string
+          enum: [active, inactive]
+        cost_per_1k_input_tokens_usd:
+          type: number
+        cost_per_1k_output_tokens_usd:
+          type: number
+        typical_latency_ms:
+          type: integer
+        context_window_tokens:
+          type: integer
+        nfr_scores:
+          $ref: '#/components/schemas/NFRScores'
+        updated_at:
+          type: string
+          format: date-time
+
+    ModelList:
+      type: object
+      properties:
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/Model'
+        total:
+          type: integer
+
+    NFRScores:
+      type: object
+      properties:
+        latency:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        cost:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        accuracy:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+
+    RoutingConfig:
+      type: object
+      properties:
+        failover_chain:
+          type: array
+          items:
+            $ref: '#/components/schemas/FailoverLevel'
+        nfr_mapping:
+          type: array
+          items:
+            $ref: '#/components/schemas/NFRMapping'
+        similarity_threshold:
+          type: number
+        propagated_at:
+          type: string
+          format: date-time
+
+    FailoverLevel:
+      type: object
+      properties:
+        level:
+          type: integer
+        description:
+          type: string
+        candidates:
+          type: array
+          items:
+            type: string
+
+    NFRMapping:
+      type: object
+      properties:
+        nfr:
+          type: object
+          properties:
+            latency:
+              type: string
+            cost:
+              type: string
+            accuracy:
+              type: string
+        primary:
+          type: string
+        fallbacks:
+          type: array
+          items:
+            type: string
+
+    RoutingUpdateResponse:
+      type: object
+      properties:
+        updated:
+          type: boolean
+        propagated_at:
+          type: string
+          format: date-time
+        propagation_lag_seconds:
+          type: integer
+        audit_id:
+          type: string
+          format: uuid
+
+    RoutingHistory:
+      type: object
+      properties:
+        versions:
+          type: array
+          items:
+            type: object
+            properties:
+              version:
+                type: integer
+              created_at:
+                type: string
+                format: date-time
+              created_by:
+                type: string
+                format: uuid
+              is_active:
+                type: boolean
+              change_reason:
+                type: string
+
+    User:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+        tier:
+          type: string
+          enum: [free, basic, pro, enterprise]
+        status:
+          type: string
+          enum: [active, inactive]
+        api_key_prefix:
+          type: string
+        api_key_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        quota:
+          type: object
+          properties:
+            daily_limit:
+              type: integer
+              nullable: true
+            daily_used:
+              type: integer
+            daily_remaining:
+              type: integer
+              nullable: true
+            daily_reset_at:
+              type: string
+              format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    UserList:
+      type: object
+      properties:
+        users:
+          type: array
+          items:
+            $ref: '#/components/schemas/User'
+        total:
+          type: integer
+        next_cursor:
+          type: string
+          nullable: true
+
+    UserCreateResponse:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+        tier:
+          type: string
+        api_key:
+          type: string
+          description: "Plaintext API key — shown ONCE only; cannot be recovered"
+        api_key_prefix:
+          type: string
+        api_key_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    TierChangeResponse:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        previous_tier:
+          type: string
+        new_tier:
+          type: string
+        effective_at:
+          type: string
+          format: date-time
+        propagation_lag_seconds:
+          type: integer
+        audit_id:
+          type: string
+          format: uuid
+
+    ApiKeyRotateResponse:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        new_api_key:
+          type: string
+          description: "Plaintext API key — shown ONCE only"
+        new_api_key_prefix:
+          type: string
+        new_api_key_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        previous_key_revokes_at:
+          type: string
+          format: date-time
+        audit_id:
+          type: string
+          format: uuid
+
+    ApiKeyRevokeResponse:
+      type: object
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        revoked_at:
+          type: string
+          format: date-time
+        audit_id:
+          type: string
+          format: uuid
+
+    SimulateFailureResponse:
+      type: object
+      properties:
+        simulation_id:
+          type: string
+          format: uuid
+        target_type:
+          type: string
+        target:
+          type: string
+        failure_mode:
+          type: string
+        active_from:
+          type: string
+          format: date-time
+        active_until:
+          type: string
+          format: date-time
+        audit_id:
+          type: string
+          format: uuid
+
+    DLQList:
+      type: object
+      properties:
+        dead_letters:
+          type: array
+          items:
+            type: object
+            properties:
+              queue_id:
+                type: string
+                format: uuid
+              tier:
+                type: string
+              enqueued_at:
+                type: string
+                format: date-time
+              dead_lettered_at:
+                type: string
+                format: date-time
+              dead_letter_reason:
+                type: string
+                enum: [ttl_expired, max_retries_exceeded]
+              retry_count:
+                type: integer
+              payload_summary:
+                type: object
+                properties:
+                  model:
+                    type: string
+                  prompt_tokens_estimate:
+                    type: integer
+                  nfr_latency:
+                    type: string
+        total:
+          type: integer
+        next_cursor:
+          type: string
+          nullable: true
+
+    ReplayResponse:
+      type: object
+      properties:
+        queue_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [queued]
+        tier:
+          type: string
+        status_url:
+          type: string
+        replayed_at:
+          type: string
+          format: date-time
+        audit_id:
+          type: string
+          format: uuid
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              type: object
+        request_id:
+          type: string
+          format: uuid
+        timestamp:
+          type: string
+          format: date-time

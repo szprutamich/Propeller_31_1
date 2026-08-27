@@ -1,0 +1,15 @@
+{
+  "name": "my-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "apps/ui"
+  ],
+  "scripts": {
+    "ui": "npm run dev --workspace=apps/ui",
+    "build:ui": "npm run build --workspace=apps/ui",
+    "test:ui": "npm run test --workspace=apps/ui",
+    "lint": "npm run lint --workspaces --if-present"
+  },
+  "devDependencies": {}
+}
